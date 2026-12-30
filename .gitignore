@@ -1,6 +1,6 @@
 # personal photos and everything generated from them: never commit
-data/
-report/
+/data/
+/report/
 *.sqlite
 
 # environment, tooling
