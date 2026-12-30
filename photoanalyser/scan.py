@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .config import Config
 from .models import FileEntry, Kind, ScanResult
+from .progress import NULL
 
 
 def classify(name: str, cfg: Config) -> Kind:
@@ -21,9 +22,10 @@ def classify(name: str, cfg: Config) -> Kind:
     return Kind.OTHER
 
 
-def scan_tree(root: Path, label: str, cfg: Config) -> ScanResult:
+def scan_tree(root: Path, label: str, cfg: Config, reporter=NULL) -> ScanResult:
     result = ScanResult()
     root = root.resolve()
+    task = reporter.task(f"scanning {label}")  # total unknown until the walk ends
 
     def onerror(e: OSError) -> None:
         result.errors.append(f"{e.filename}: {e.strerror}")
@@ -34,6 +36,7 @@ def scan_tree(root: Path, label: str, cfg: Config) -> ScanResult:
         result.dirs.append("" if rel_dir == "." else rel_dir)
         for name in sorted(filenames):
             p = Path(dirpath) / name
+            task.tick()
             try:
                 st = p.stat()
             except OSError as e:
@@ -42,4 +45,5 @@ def scan_tree(root: Path, label: str, cfg: Config) -> ScanResult:
             rel = p.relative_to(root).as_posix()
             result.entries.append(
                 FileEntry(label, rel, p, classify(name, cfg), st.st_size, st.st_mtime))
+    task.finish()
     return result

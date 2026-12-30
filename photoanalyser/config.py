@@ -50,7 +50,9 @@ class Config:
     stage_generated: tuple[float, float] = (0.0, 0.80)  # processed NEF with a JPG / processed NEF
     stage_selected: tuple[float, float] = (0.0, 0.10)   # favourites / generated JPGs
 
-    # --- performance ---
+    # --- performance (single-thread cost model, used only for the up-front time estimate) ---
+    cost_nef_ms: float = 10.0       # reading NEF EXIF touches only the header: cost per file, not per MB
+    cost_jpg_mb_per_s: float = 54.0 # JPG decode + perceptual hash throughput
     workers: int = 4
 
     @classmethod

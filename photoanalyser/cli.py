@@ -14,6 +14,7 @@ from .matching import Matcher
 from .models import Kind
 from .pairing import build_photos, processing_by_directory, processing_summary
 from .pipeline import load_infos
+from .progress import NULL, Reporter
 from .report import write_report
 from .report.builder import ReportData
 from .scan import scan_tree
@@ -29,10 +30,10 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 def run(originals: Path, favourites: Path, out: Path, cache_path: Path | None, cfg: Config,
-        log=print) -> ReportData:
+        log=print, reporter=NULL) -> ReportData:
     t0 = time.time()
-    orig_scan = scan_tree(originals, "originals", cfg)
-    fav_scan = scan_tree(favourites, "favourites", cfg)
+    orig_scan = scan_tree(originals, "originals", cfg, reporter)
+    fav_scan = scan_tree(favourites, "favourites", cfg, reporter)
     log(f"scanned {len(orig_scan.entries)} original and {len(fav_scan.entries)} favourite files")
 
     if cache_path is not None:
@@ -40,7 +41,7 @@ def run(originals: Path, favourites: Path, out: Path, cache_path: Path | None, c
     cache = Cache(cache_path)
     try:
         entries = orig_scan.entries + fav_scan.entries
-        infos = load_infos(entries, cfg, cache)
+        infos = load_infos(entries, cfg, cache, reporter)
         log(f"hashed/read metadata ({cache.hits} cached, {cache.verified} re-verified by hash, "
             f"{cache.misses} computed) in {time.time() - t0:.1f}s")
         marks = {k: True for k in cache.marks()}
@@ -85,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache", type=Path,
                     help="SQLite cache file (default: <out>/cache.sqlite; must be outside both trees)")
     ap.add_argument("--no-cache", action="store_true", help="do not read or write a cache")
+    ap.add_argument("--quiet", action="store_true", help="no progress output on long steps")
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["serve"]:
         from .server import serve_main
@@ -106,5 +108,5 @@ def main(argv: list[str] | None = None) -> int:
         print("note: one tree is inside the other; files may be counted in both", file=sys.stderr)
 
     cfg = Config.from_toml(a.config) if a.config else Config()
-    run(a.originals, a.favourites, a.out, cache_path, cfg)
+    run(a.originals, a.favourites, a.out, cache_path, cfg, reporter=NULL if a.quiet else Reporter())
     return 0

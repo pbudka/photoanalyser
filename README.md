@@ -11,6 +11,8 @@ Open `report/index.html`. Pages: Overview, Matches, Albums, Duplicates, Sequence
 
 * Inputs are only ever opened for reading. `--out` and the cache (`--cache`, default
   `<out>/cache.sqlite`; `--no-cache` to disable) must be outside both trees or the run is refused.
+* Long steps report progress on stderr after the first second (in place on a terminal, a line every
+  5 s when redirected); `--quiet` turns it off.
 * Match confidence: exact (SHA-256) / likely visual / probable (EXIF) / ambiguous / no reliable match.
   Filenames and filesystem dates are never evidence. Uncertain results list all candidates.
 * XMP (Adobe Camera Raw) and PP3 (RawTherapee) sidecars are not parsed; their presence marks a NEF as

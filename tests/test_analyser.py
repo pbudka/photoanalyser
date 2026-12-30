@@ -538,3 +538,207 @@ def test_server_serves_only_report_pages(served):
                  "/..%5Ccache.sqlite", "/missing.html"):
         assert call("GET", path)[0] == 404, path
     assert call("GET", "/matches.html")[0] == 200
+
+
+# ------------------------------------------------------------- progress
+import io
+
+from photoanalyser.progress import NULL, Reporter, fmt_secs
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_progress_is_silent_for_short_steps():
+    out, clk = io.StringIO(), FakeClock()
+    with Reporter(out, clock=clk).task("hashing", 100) as t:
+        for _ in range(100):
+            clk.t += 0.005               # whole step takes 0.5 s, below the 1 s grace period
+            t.tick()
+    assert out.getvalue() == ""
+
+
+def test_progress_lines_when_redirected_are_throttled_with_eta_and_final_summary():
+    out, clk = io.StringIO(), FakeClock()
+    with Reporter(out, clock=clk).task("hashing", 100) as t:
+        for _ in range(100):
+            clk.t += 0.5                 # 50 s in total
+            t.tick()
+    lines = out.getvalue().splitlines()
+    assert 8 <= len(lines) <= 12                       # about one per 5 s, not one per file
+    assert "\r" not in out.getvalue()
+    assert any("%" in l and "left" in l for l in lines[:-1])
+    assert lines[-1] == "hashing: 100/100 done in 50s"
+
+
+def test_progress_updates_one_line_in_place_on_a_terminal():
+    out, clk = FakeTTY(), FakeClock()
+    with Reporter(out, clock=clk).task("hashing", 10) as t:
+        for _ in range(10):
+            clk.t += 1.0
+            t.tick()
+    text = out.getvalue()
+    assert text.count("\r") >= 5 and text.count("\n") == 1 and text.endswith("\n")
+    assert text.rstrip().endswith("hashing: 10/10 done in 10s")      # the line is padded to hide leftovers
+
+
+def test_progress_without_total_and_when_stopped_by_an_error():
+    out, clk = io.StringIO(), FakeClock()
+    with pytest.raises(RuntimeError):
+        with Reporter(out, clock=clk).task("scanning originals") as t:
+            for _ in range(3):
+                clk.t += 2.0
+                t.tick()
+            raise RuntimeError("boom")
+    lines = out.getvalue().splitlines()
+    assert "found" in lines[0] and lines[-1].startswith("scanning originals: 3 stopped")
+
+
+def test_progress_counts_are_exact_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+    task = Reporter(io.StringIO()).task("x", 4000)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: task.tick(), range(4000)))
+    assert task.n == 4000
+
+
+def test_pipeline_and_scan_report_progress_per_file(tmp_path):
+    for i in range(5):
+        save(scene(60 + i), tmp_path / f"orig/2101/a/DSC_{i:04d}.jpg")
+    (tmp_path / "fav").mkdir()
+    seen = {}
+
+    class Spy:
+        def say(self, text): pass
+
+        def task(self, label, total=None, weight=None):
+            seen[label] = [total, 0]
+            t = seen[label]
+
+            class T:
+                def tick(self, n=1, weight=None): t[1] += n
+                def finish(self, ok=True): pass
+                def __enter__(self): return self
+                def __exit__(self, *e): pass
+            return T()
+
+    run(tmp_path / "orig", tmp_path / "fav", tmp_path / "out", tmp_path / "c.sqlite", CFG,
+        log=lambda *_: None, reporter=Spy())
+    assert seen["scanning originals"][1] == 5
+    assert seen["checking cache"] == [5, 5]
+    assert seen["hashing and reading EXIF"] == [5, 5]            # all five were cache misses
+    seen.clear()
+    run(tmp_path / "orig", tmp_path / "fav", tmp_path / "out", tmp_path / "c.sqlite", CFG,
+        log=lambda *_: None, reporter=Spy())
+    assert "hashing and reading EXIF" not in seen                # second run: nothing left to hash
+    assert seen["checking cache"] == [5, 5]
+
+
+def test_cli_accepts_quiet_and_fmt_secs(tmp_path):
+    from photoanalyser.cli import main
+    save(scene(70), tmp_path / "orig/2101/a/DSC_0001.jpg")
+    (tmp_path / "fav").mkdir()
+    assert main(["--originals", str(tmp_path / "orig"), "--favourites", str(tmp_path / "fav"),
+                 "--out", str(tmp_path / "out"), "--quiet"]) == 0
+    assert [fmt_secs(x) for x in (5, 65, 3725)] == ["5s", "1m05s", "1h02m"]
+
+
+# ------------------------------------------------------------- incremental cache / resume
+from photoanalyser import pipeline
+from photoanalyser.cache import Cache as _Cache
+
+
+def _jpgs(tmp_path, n):
+    for i in range(n):
+        save(scene(100 + i), tmp_path / f"orig/2101/a/DSC_{i:04d}.jpg")
+    scan = scan_tree(tmp_path / "orig", "originals", CFG)
+    return scan.entries
+
+
+def test_cache_is_saved_as_the_run_proceeds_and_survives_an_interrupt(tmp_path, monkeypatch):
+    entries = _jpgs(tmp_path, 12)
+    real = pipeline._compute
+    calls = {"n": 0}
+
+    def flaky(e, cfg):
+        calls["n"] += 1
+        if calls["n"] > 7:
+            raise KeyboardInterrupt            # simulates Ctrl+C part-way through
+        return real(e, cfg)
+
+    monkeypatch.setattr(pipeline, "COMMIT_EVERY_N", 3)
+    monkeypatch.setattr(pipeline, "_compute", flaky)
+    db = tmp_path / "c.sqlite"
+    cache = _Cache(db)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.load_infos(entries, Config(workers=1), cache)
+    # a different connection (like the next run) sees what the interrupted run finished
+    import sqlite3
+    done = sqlite3.connect(db).execute("select count(*) from entries").fetchone()[0]
+    assert 6 <= done <= 7, done
+    monkeypatch.setattr(pipeline, "_compute", real)
+    cache2 = _Cache(db)
+    infos = pipeline.load_infos(entries, Config(workers=1), cache2)
+    assert (cache2.hits, cache2.misses) == (done, 12 - done)      # resumed: only the rest was computed
+    assert len(infos) == 12 and all(i.sha256 for i in infos.values())
+
+
+def test_interrupt_does_not_wait_for_the_queued_files(tmp_path, monkeypatch):
+    entries = _jpgs(tmp_path, 30)
+    real = pipeline._compute
+    started = []
+
+    def slow(e, cfg):
+        started.append(e.name)
+        if len(started) == 3:
+            raise KeyboardInterrupt
+        time.sleep(0.05)
+        return real(e, cfg)
+
+    import time
+    monkeypatch.setattr(pipeline, "_compute", slow)
+    t = time.time()
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.load_infos(entries, Config(workers=2), _Cache(None))
+    assert len(started) < 30 and time.time() - t < 3           # queue was cancelled, not drained
+
+
+def test_estimate_is_announced_for_big_jobs_and_uses_weights(tmp_path, monkeypatch):
+    entries = _jpgs(tmp_path, 4)
+    said = []
+
+    class R:
+        def say(self, text): said.append(text)
+        def task(self, label, total=None, weight=None):
+            class T:
+                def tick(self, n=1, weight=None): pass
+                def __enter__(self): return self
+                def __exit__(self, *e): pass
+            return T()
+
+    slow_cfg = Config(workers=1, cost_jpg_mb_per_s=0.0001)       # pretend decoding is extremely slow
+    pipeline.load_infos(entries, slow_cfg, _Cache(None), R())
+    assert said and "estimated about" in said[0] and "4 JPG" in said[0]
+    said.clear()
+    pipeline.load_infos(entries, Config(workers=1), _Cache(None), R())   # real speed: tiny job, stay quiet
+    assert said == []
+
+
+def test_weighted_progress_estimates_from_work_done_not_file_count():
+    out, clk = io.StringIO(), FakeClock()
+    with Reporter(out, clock=clk).task("hashing", 3, weight=100.0) as t:
+        clk.t += 10
+        t.tick(weight=90.0)            # one big file is 90% of the work
+        clk.t += 1
+        t.tick(weight=5.0)
+    assert any("(90%)" in l or "(95%)" in l for l in out.getvalue().splitlines())
